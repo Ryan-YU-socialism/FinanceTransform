@@ -1,0 +1,82 @@
+"""一键运行端到端闭环演示（使用最简趋势策略 Demo）：
+给定 AI4MATH 形式化策略 -> 因果信号处理 + Causal DiT 提升信噪比
+-> 虚拟盘 RL 训练策略条件 Looped Transformer -> 严格样本外真实结果对比
+-> Paper 完整成交与资金费闭环校验。
+"""
+
+from __future__ import annotations
+
+import json
+
+from financetransform.causal import PointInTimeDataFeed
+from financetransform.execution import LocalPaperAdapter
+from financetransform.pipeline import (
+    SIMPLE_MOMENTUM_STRATEGY_DSL,
+    EndToEndPipeline,
+    LivePaperRunner,
+    PipelineConfig,
+    generate_regime_bars,
+)
+
+
+def main() -> None:
+    bars = generate_regime_bars(num_bars=320, seed=42)
+    # 严格按时间顺序切分，禁止后续阶段与前序阶段重叠
+    dit_bars = bars[:140]
+    rl_bars = bars[140:230]
+    eval_bars = bars[230:]
+
+    cfg = PipelineConfig(
+        window_size=24,
+        dit_epochs=6,
+        rl_episodes=3,
+        num_loops=4,
+        grad_last_k_loops=2,
+    )
+    pipeline = EndToEndPipeline(SIMPLE_MOMENTUM_STRATEGY_DSL, pipeline_config=cfg)
+
+    print(f"[1/4] 设备: {pipeline.device}")
+    print(
+        f"      策略(最简Demo): {pipeline.strategy.spec.name} | "
+        f"因果证明={pipeline.strategy.causality_proof.ok} (warmup={pipeline.strategy.causality_proof.warmup}) | "
+        f"Z3一致性={pipeline.strategy.invariant_report.ok if pipeline.strategy.invariant_report else False}"
+    )
+
+    dit_losses = pipeline.train_causal_dit(dit_bars)
+    print(f"[2/4] Causal DiT 去噪预训练完成: 初始Loss={dit_losses[0]:.5f} -> 末轮Loss={dit_losses[-1]:.5f}")
+
+    pre_summary, _ = pipeline.evaluate_walkforward(eval_bars, enforce_split_boundary=False)
+    rl_stats = pipeline.train_virtual_rl(rl_bars)
+    post_summary, _ = pipeline.evaluate_walkforward(eval_bars)
+
+    print(f"[3/4] 虚拟环境 RL 训练完成 ({len(rl_stats)} episodes): {json.dumps(rl_stats, ensure_ascii=False)}")
+    print("[4/4] 样本外虚拟盘验证对比:")
+    print(
+        f"      RL前: final_equity={pre_summary.final_equity:.2f}, ret={pre_summary.total_return:.4%}, "
+        f"max_dd={pre_summary.max_drawdown:.4%}, pred_mse={pre_summary.prediction_mse:.6f}, "
+        f"dir_acc={pre_summary.directional_accuracy:.2%}, snr_db={pre_summary.mean_snr_db:.2f}"
+    )
+    print(
+        f"      RL后: final_equity={post_summary.final_equity:.2f}, ret={post_summary.total_return:.4%}, "
+        f"max_dd={post_summary.max_drawdown:.4%}, pred_mse={post_summary.prediction_mse:.6f}, "
+        f"dir_acc={post_summary.directional_accuracy:.2%}, snr_db={post_summary.mean_snr_db:.2f}, "
+        f"rule_act(hard/alpha/soft)={tuple(round(x, 3) for x in post_summary.mean_rule_activations)}"
+    )
+
+    # Paper 同构下单 + 下一根行情撮合与资金费结算闭环验证
+    feed = PointInTimeDataFeed(eval_bars)
+    decision_bar = eval_bars[-2]
+    settle_bar = eval_bars[-1]
+    view = feed.view(decision_bar.instrument, decision_bar.available_ns, window=cfg.window_size)
+    runner = LivePaperRunner(pipeline, LocalPaperAdapter())
+    live_res = runner.decide_and_submit(view)
+    snap, events = runner.settle_on_bar(settle_bar)
+    print(
+        f"[Paper 闭环验证] pred_return={live_res['pred_return']:.6f}, "
+        f"shielded_weight={live_res['shielded_weight']:.4f}, "
+        f"fills={len(events)}, settled_equity={snap.equity:.2f}, positions={snap.positions}"
+    )
+
+
+if __name__ == "__main__":
+    main()

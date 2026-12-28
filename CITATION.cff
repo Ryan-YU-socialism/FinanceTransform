@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+message: "If you use FinanceTransform in your research, please cite it using the metadata below."
+type: software
+title: "FinanceTransform: Causal Zero-Lookahead Quantitative Trading with AI4MATH Formal Strategies and Quant Transformer Fusion"
+abstract: >-
+  FinanceTransform is a strictly causal (zero-lookahead) quantitative research and
+  execution system. It combines an AI4MATH formal strategy layer (Lean 4-style DSL,
+  dimension-typed AST, causality proofs, Z3 SMT invariant checking and a runtime
+  mathematical shield), multi-scale causal signal processing (causal STFT, wavelets,
+  Hilbert shock index, Causal RevIN, Causal DiT denoising), a strategy-conditioned
+  Looped Transformer that fuses MASTER, PatchTST, DLinear/TimeMixer,
+  iTransformer/TimeXer and Differential Attention under strict causal masks, and a
+  point-in-time virtual exchange for RL with next-bar-open matching and a
+  NautilusTrader 1.231 bridge. The V3 release adds a 12-factor ablation study and the
+  pruned P2 UltraLite configuration (PipelineConfig.pruned_best()), which matches the
+  full V3 mean Sharpe on six real-market scenarios at an 8.2x lower wall-clock cost.
+authors:
+  - name: "Ryan-YU-socialism"
+  - name: "FinanceTransform Contributors"
+repository-code: "https://github.com/Ryan-YU-socialism/FinanceTransform"
+version: "0.3.0"
+date-released: "2026-12-28"
+license: MIT
+keywords:
+  - quantitative-finance
+  - time-series-forecasting
+  - causal-inference
+  - look-ahead-bias
+  - transformer
+  - reinforcement-learning
+  - formal-verification
+  - z3
+  - ai4math
+  - diffusion-models
+  - nautilus-trader
