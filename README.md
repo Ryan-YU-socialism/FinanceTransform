@@ -8,6 +8,8 @@
 
 *Causal Zero-Lookahead Quantitative Trading with AI4MATH Formal Strategies, Causal Signal Processing and Quant Transformer Fusion*
 
+[![CI](https://github.com/Ryan-YU-socialism/FinanceTransform/actions/workflows/ci.yml/badge.svg)](https://github.com/Ryan-YU-socialism/FinanceTransform/actions/workflows/ci.yml)
+[![Interactive Report](https://img.shields.io/badge/Live_Report-GitHub_Pages-0D9488?logo=githubpages&logoColor=white)](https://ryan-yu-socialism.github.io/FinanceTransform/)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.10%2B-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![NautilusTrader](https://img.shields.io/badge/NautilusTrader-1.231.0-1F2937)](https://nautilustrader.io/)
@@ -15,7 +17,7 @@
 [![Tests](https://img.shields.io/badge/tests-102_passed-2EA44F?logo=pytest&logoColor=white)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-[技术报告 V3](docs/TECHNICAL_REPORT_V3.md) · [交互式 HTML 看板](docs/v3_final_report.html) · [架构蓝图](docs/ARCHITECTURE.md) · [技术报告 V2](docs/TECHNICAL_REPORT_V2.md) · [引用](#引用--citation)
+[在线交互式看板 (GitHub Pages)](https://ryan-yu-socialism.github.io/FinanceTransform/) · [技术报告 V3](docs/TECHNICAL_REPORT_V3.md) · [本地 HTML 看板](docs/v3_final_report.html) · [架构蓝图](docs/ARCHITECTURE.md) · [技术报告 V2](docs/TECHNICAL_REPORT_V2.md) · [引用](#引用--citation)
 
 </div>
 
