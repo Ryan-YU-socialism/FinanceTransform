@@ -194,12 +194,16 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["benchmark", "ablation", "pruned"], default="ablation")
     parser.add_argument("--subset", choices=["ablation4", "core", "all"], default="core")
+    parser.add_argument("--strategy", type=str, default="", help="可选：用任意注册策略名或 .dsl 文件路径覆盖默认策略")
     parser.add_argument("--fast", action="store_true", help="消融快速模式 (dit=6, sup=8, rl=4)")
     parser.add_argument("--variants", type=str, default="", help="逗号分隔的消融编号前缀过滤，如 00,01,02")
     parser.add_argument("--out", type=str, default="", help="自定义输出 JSON 路径")
     args = parser.parse_args()
 
     all_scenarios = _load_scenarios(Path("data/cache"))
+    if args.strategy.strip():
+        for sc in all_scenarios:
+            sc["dsl"] = args.strategy.strip()
     if args.subset == "ablation4":
         keep = {"BTC_1h_Spectral", "CN_510300_1d", "HK_0700_1d", "US_SPY_1d"}
         scenarios = [s for s in all_scenarios if s["name"] in keep]

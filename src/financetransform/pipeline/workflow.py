@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -35,16 +36,35 @@ from financetransform.models.looped_transformer import (
     LoopedTransformerConfig,
     StrategyLoopedTransformer,
 )
+from financetransform.pipeline.strategies import (
+    BasePythonStrategy,
+    CallablePythonStrategy,
+    StrategyInput,
+    resolve_strategy_input,
+)
 from financetransform.portfolio import PortfolioLedger, RiskLimits, RiskManager
 from financetransform.rl.trading_env import CausalTradingEnv
-from financetransform.signals.causal_spectral import CausalSignalConfig, CausalSignalProcessor
+from financetransform.signals.causal_spectral import FEATURE_NAMES, CausalSignalConfig, CausalSignalProcessor
 from financetransform.simulation import MatchingConfig
 from financetransform.strategy.ast_ir import StrategySpec
-from financetransform.strategy.compiler import CompiledStrategy, compile_strategy
+from financetransform.strategy.compiler import (
+    CompiledStrategy,
+    StrategySignals,
+    causal_rolling_autocorr,
+    compile_strategy,
+)
 from financetransform.strategy.encoder import StrategyEncoder, StrategyEncoderConfig
 from financetransform.strategy.grammar import parse_strategy
 from financetransform.strategy.shield import ShieldContext, StrategyShield
-from financetransform.strategy.verifier import CausalityProof, InvariantReport
+from financetransform.strategy.verifier import (
+    CAUSALITY_THEOREM,
+    CausalityError,
+    CausalityProof,
+    HardLimits,
+    InvariantReport,
+    ProofStep,
+    verify_invariants_z3,
+)
 
 PRED_RETURN_CLIP = 0.5
 
@@ -140,13 +160,211 @@ class PipelineConfig:
 
 @dataclass
 class PreparedStrategy:
-    """经过 AI4MATH 解析、因果证明、Z3 验证与编译的完整策略包。"""
+    """经过 AI4MATH 解析/适配、因果证明、Z3 验证与编译的完整策略包。"""
 
     spec: StrategySpec
-    compiled: CompiledStrategy
+    compiled: Any
     causality_proof: CausalityProof
     invariant_report: InvariantReport | None
     shield: StrategyShield
+
+
+def _sanitize_strategy_ident(raw_name: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in raw_name.strip())
+    if not cleaned or not cleaned[0].isalpha():
+        cleaned = "Py_" + cleaned
+    return cleaned
+
+
+def _build_python_anchor_spec(py_strat: BasePythonStrategy) -> StrategySpec:
+    """为纯 Python 自定义策略构造形式化 HardLimits 锚定 Spec，供 Z3 与 StrategyEncoder 使用。"""
+    lim = py_strat.limits
+    ident = _sanitize_strategy_ident(py_strat.name)
+    hint_text = (py_strat.description or f"custom python strategy {ident}").replace('"', "'")
+    dsl = f"""
+strategy {ident} {{
+  parameters {{
+    scale_anchor : float := 1.0 in [0.5, 2.0];
+  }}
+  preconditions {{
+    require has_liq : volume > 0;
+  }}
+  alpha_expr := tanh(short_z * 0.0);
+  invariants {{
+    hard h_lev   : max_leverage <= {lim.max_leverage};
+    hard h_pos   : max_position <= {lim.max_position};
+    hard h_min   : min_position >= {lim.min_position};
+    hard h_short : allow_short == {"true" if lim.allow_short else "false"};
+    hard h_turn  : max_turnover <= {lim.max_turnover};
+    hard h_dd    : max_drawdown <= {lim.max_drawdown};
+    hard h_shk   : shock_threshold <= {lim.shock_threshold};
+    hint "{hint_text}";
+  }}
+  sizing {{
+    target := clip(alpha, -1.0, 1.0);
+    scale  := 1.0;
+  }}
+}}
+"""
+    return parse_strategy(dsl)
+
+
+def _verify_python_strategy_causality(
+    py_strat: BasePythonStrategy,
+    processor: CausalSignalProcessor,
+) -> CausalityProof:
+    """通过未来数据扰动不变性检验纯 Python 自定义策略是否严格因果（不偷看未来）。"""
+    rng = np.random.default_rng(2026)
+    n = 80
+    cutoff = 50
+    ret = rng.normal(0.0, 0.015, size=n)
+    c_a = 100.0 * np.exp(np.cumsum(ret))
+    v_a = rng.uniform(50.0, 500.0, size=n)
+    o_a = c_a * (1.0 + rng.normal(0.0, 0.002, size=n))
+    h_a = np.maximum(o_a, c_a) * 1.005
+    l_a = np.minimum(o_a, c_a) * 0.995
+    f_a = processor.transform(c_a, v_a)
+
+    c_b, v_b = c_a.copy(), v_a.copy()
+    o_b, h_b, l_b = o_a.copy(), h_a.copy(), l_a.copy()
+    c_b[cutoff:] *= 3.0
+    v_b[cutoff:] *= 25.0
+    o_b[cutoff:] *= 3.0
+    h_b[cutoff:] *= 3.2
+    l_b[cutoff:] *= 2.8
+    f_b = processor.transform(c_b, v_b)
+
+    sig_a = np.asarray(
+        py_strat.compute_alpha(c_a, v_a, open_=o_a, high=h_a, low=l_a, features=f_a),
+        dtype=np.float64,
+    )
+    sig_b = np.asarray(
+        py_strat.compute_alpha(c_b, v_b, open_=o_b, high=h_b, low=l_b, features=f_b),
+        dtype=np.float64,
+    )
+    ok = sig_a.shape == (n,) and sig_b.shape == (n,) and bool(
+        np.allclose(sig_a[:cutoff], sig_b[:cutoff], rtol=1e-7, atol=1e-7)
+    )
+    violations: tuple[str, ...] = () if ok else (
+        f"自定义策略 {py_strat.name!r} 未通过未来扰动不变性检验：修改 t >= {cutoff} 后影响了前序输出",
+    )
+    step = ProofStep(
+        path=f"{py_strat.name}.compute_alpha",
+        node="python_callable",
+        rule="FutureMutationInvariance",
+        obligation=f"cutoff={cutoff}: X[0..t]=X'[0..t] => alpha(X)[:cutoff]==alpha(X')[:cutoff]",
+        discharged=ok,
+        lead=0 if ok else 1,
+        lookback=processor.config.long_window,
+    )
+    proof = CausalityProof(
+        ok=ok,
+        theorem=CAUSALITY_THEOREM,
+        steps=(step,),
+        violations=violations,
+        max_lookback=processor.config.long_window,
+        warmup=processor.config.long_window,
+    )
+    if not ok:
+        raise CausalityError(proof)
+    return proof
+
+
+class CausalPythonStrategyWrapper:
+    """将任意 BasePythonStrategy 包装为与 CompiledStrategy 同构的因果执行器。"""
+
+    signal_dim: int = 4
+
+    def __init__(
+        self,
+        py_strategy: BasePythonStrategy,
+        spec: StrategySpec,
+        causality: CausalityProof,
+        limits: HardLimits,
+        invariants: InvariantReport | None,
+        signal_config: CausalSignalConfig,
+    ) -> None:
+        self.py_strategy = py_strategy
+        self.spec = spec
+        self.causality = causality
+        self.limits = limits
+        self.invariants = invariants
+        self.signal_config = signal_config
+        self.processor = CausalSignalProcessor(signal_config)
+        self._feat_idx = {name: i for i, name in enumerate(FEATURE_NAMES)}
+        self.warmup = int(signal_config.long_window)
+
+    @property
+    def name(self) -> str:
+        return self.spec.name
+
+    def run(
+        self,
+        close: np.ndarray,
+        volume: np.ndarray | None = None,
+        *,
+        open_: np.ndarray | None = None,
+        high: np.ndarray | None = None,
+        low: np.ndarray | None = None,
+        features: np.ndarray | None = None,
+        mask_warmup: bool = False,
+    ) -> StrategySignals:
+        close_arr = np.asarray(close, dtype=np.float64)
+        n = close_arr.shape[0]
+        vol_arr = np.ones(n, dtype=np.float64) if volume is None else np.asarray(volume, dtype=np.float64)
+        feats = (
+            self.processor.transform(close_arr, vol_arr)
+            if features is None
+            else np.asarray(features, dtype=np.float64)
+        )
+        raw_alpha = np.asarray(
+            self.py_strategy.compute_alpha(
+                close_arr,
+                vol_arr,
+                open_=open_,
+                high=high,
+                low=low,
+                features=feats,
+            ),
+            dtype=np.float64,
+        )
+        if raw_alpha.shape != (n,):
+            raise ValueError(f"策略 {self.name} 返回形状应为 ({n},)，实际 {raw_alpha.shape}")
+        alpha_clean = np.nan_to_num(raw_alpha, nan=0.0, posinf=1.0, neginf=-1.0)
+        target = np.clip(alpha_clean, -1.0, 1.0)
+        pre = vol_arr > 0.0
+        if mask_warmup:
+            pre &= np.arange(n) >= self.warmup
+        alpha_sig = np.where(pre, target, 0.0)
+
+        er = np.clip(feats[:, self._feat_idx["med_efficiency_ratio"]], 0.0, 1.0)
+        ms = np.tanh(feats[:, self._feat_idx["med_trend_slope"]])
+        ls = np.tanh(feats[:, self._feat_idx["long_trend_slope"]])
+        trend_conf = np.clip(er * 0.5 * (np.abs(ms) + np.abs(ls)) * np.where(ms * ls > 0, 1.0, 0.5), 0.0, 1.0)
+
+        lp = np.log(np.maximum(close_arr, 1e-12))
+        lr = np.zeros_like(lp)
+        if n > 1:
+            lr[1:] = np.diff(lp)
+        mom_rev = causal_rolling_autocorr(lr, self.signal_config.medium_window)
+
+        sig_mat = np.stack([alpha_sig, pre.astype(np.float64), trend_conf, mom_rev], axis=1)
+        sig_mat = np.nan_to_num(sig_mat, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
+        return StrategySignals(
+            signal=sig_mat,
+            alpha_raw=alpha_clean,
+            target=target,
+            precondition=pre,
+            soft_satisfaction=np.zeros((n, 0), dtype=bool),
+            soft_labels=(),
+            features=feats,
+        )
+
+    def __call__(self, close: np.ndarray, volume: np.ndarray | None = None, **kwargs: Any) -> np.ndarray:
+        return self.run(close, volume, **kwargs).signal
+
+    def latest(self, close: np.ndarray, volume: np.ndarray | None = None, **kwargs: Any) -> np.ndarray:
+        return self.run(close, volume, **kwargs).signal[-1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,14 +554,16 @@ def _validate_causal_sequence(bars: Sequence[PointInTimeBar], stage_name: str) -
 
 
 class EndToEndPipeline:
-    """串联 AI4MATH 形式化策略、Causal DiT 去噪与策略 Looped Transformer 的完整引擎。"""
+    """串联任意可扩展策略（DSL / 文件 / 注册名 / Python 类）、信号处理与 Quant Transformer 的完整引擎。"""
 
     def __init__(
         self,
-        dsl_text: str,
+        strategy: StrategyInput,
         *,
         pipeline_config: PipelineConfig | None = None,
         signal_config: CausalSignalConfig | None = None,
+        strategy_params: Mapping[str, Any] | None = None,
+        verify_custom_causality: bool = True,
     ) -> None:
         self.cfg = pipeline_config or PipelineConfig()
         self.signal_cfg = signal_config or CausalSignalConfig(
@@ -360,8 +580,12 @@ class EndToEndPipeline:
         else:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        self.strategy = self.prepare_strategy(dsl_text)
         self.signal_proc = CausalSignalProcessor(self.signal_cfg)
+        self.strategy = self.prepare_strategy(
+            strategy,
+            params=strategy_params,
+            verify_custom_causality=verify_custom_causality,
+        )
         self._dit_max_available_ns: int | None = None
         self._rl_max_available_ns: int | None = None
 
@@ -412,16 +636,67 @@ class EndToEndPipeline:
             )
         ).to(self.device)
 
-    def prepare_strategy(self, dsl_text: str) -> PreparedStrategy:
-        """阶段 1：解析策略并运行 AI4MATH 类型、因果与 Z3 形式化证明。"""
-        spec = parse_strategy(dsl_text)
-        compiled = compile_strategy(spec, signal_config=self.signal_cfg, check_invariants=True)
-        shield = StrategyShield.from_spec(spec)
+    def prepare_strategy(
+        self,
+        strategy: StrategyInput,
+        *,
+        params: Mapping[str, Any] | None = None,
+        verify_custom_causality: bool = True,
+    ) -> PreparedStrategy:
+        """阶段 1：解析任意策略（注册名 / `.dsl` 文件 / DSL 文本 / StrategySpec / Python 策略）并完成验证。"""
+        resolved = resolve_strategy_input(strategy)
+        if callable(resolved) and not isinstance(resolved, (BasePythonStrategy, StrategySpec, str)):
+            fn_name = getattr(resolved, "__name__", "CustomCallableStrategy")
+            resolved = CallablePythonStrategy(fn_name, resolved)
+
+        if isinstance(resolved, BasePythonStrategy):
+            spec = _build_python_anchor_spec(resolved)
+            inv_report = verify_invariants_z3(spec)
+            inv_report.raise_if_failed()
+            causality_proof = (
+                _verify_python_strategy_causality(resolved, self.signal_proc)
+                if verify_custom_causality
+                else CausalityProof(
+                    ok=True,
+                    theorem=CAUSALITY_THEOREM,
+                    steps=(),
+                    violations=(),
+                    max_lookback=self.signal_cfg.long_window,
+                    warmup=self.signal_cfg.long_window,
+                )
+            )
+            shield = StrategyShield.from_spec(spec)
+            compiled = CausalPythonStrategyWrapper(
+                resolved,
+                spec=spec,
+                causality=causality_proof,
+                limits=shield.limits,
+                invariants=inv_report,
+                signal_config=self.signal_cfg,
+            )
+            return PreparedStrategy(
+                spec=spec,
+                compiled=compiled,
+                causality_proof=causality_proof,
+                invariant_report=inv_report,
+                shield=shield,
+            )
+
+        spec = parse_strategy(resolved) if isinstance(resolved, str) else resolved
+        if not isinstance(spec, StrategySpec):
+            raise TypeError(f"不支持的策略类型: {type(resolved)!r}")
+        compiled_dsl = compile_strategy(
+            spec,
+            signal_config=self.signal_cfg,
+            params=params,
+            check_invariants=True,
+        )
+        shield = StrategyShield.from_spec(compiled_dsl.spec)
         return PreparedStrategy(
-            spec=spec,
-            compiled=compiled,
-            causality_proof=compiled.causality,
-            invariant_report=compiled.invariants,
+            spec=compiled_dsl.spec,
+            compiled=compiled_dsl,
+            causality_proof=compiled_dsl.causality,
+            invariant_report=compiled_dsl.invariants,
             shield=shield,
         )
 

@@ -1,10 +1,19 @@
-"""内置 AI4MATH 形式化多尺度策略库与带微观结构的合成金融行情生成器。"""
+"""内置 AI4MATH 形式化多尺度策略库、可扩展策略注册中心与 Python 自定义策略适配器。"""
 
 from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
 from financetransform.domain import PointInTimeBar
+from financetransform.strategy.verifier import HardLimits
+
+if TYPE_CHECKING:  # pragma: no cover
+    from financetransform.strategy.ast_ir import StrategySpec
 
 BUY_LOW_SELL_HIGH_DSL = """
 -- 最简“高卖低买”形式化策略（基于因果去噪短中盘偏离度 + 死区降换手，适合验证系统绩效）
@@ -172,6 +181,199 @@ strategy EquityLongTiming {
   }
 }
 """
+
+VOLATILITY_BREAKOUT_DSL = """
+-- 波动率压缩突破策略（低波动蓄势后的方向性突破 + 冲击波保护）
+strategy VolatilityBreakout {
+  parameters {
+    fast_win : int   := 8    in [4, 24];
+    vol_cap  : float := 0.04 in [0.005, 0.20];
+  }
+  preconditions {
+    require has_liq  : volume > 0;
+    require no_shock : abs(shockwave) < 0.92;
+  }
+  alpha_expr := tanh(0.60 * ts_zscore(close, fast_win) + 0.40 * med_slope)
+                * if_else(short_vol <= vol_cap, 1.0, 0.45);
+  invariants {
+    hard h_lev   : max_leverage <= 1.0;
+    hard h_pos   : max_position <= 0.85;
+    hard h_min   : min_position >= -0.85;
+    hard h_short : allow_short == true;
+    hard h_turn  : max_turnover <= 0.55;
+    hard h_dd    : max_drawdown <= 0.22;
+    hard h_shk   : shock_threshold <= 0.90;
+    soft s_order : fft_entropy < 0.94;
+    hint "directional breakout weighted by causal volatility compression";
+  }
+  sizing {
+    target    := clip(alpha, -1.0, 1.0);
+    scale     := 1.0;
+    smoothing := 2;
+    deadband  := 0.06;
+  }
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# 可扩展策略接口与全局策略注册中心
+# ---------------------------------------------------------------------------
+
+
+class BasePythonStrategy(ABC):
+    """任意纯 Python 自定义量化策略基类。
+
+    用户只需继承本类并实现 ``compute_alpha(...)``，即可无缝接入 ``EndToEndPipeline``，
+    自动获得：未来函数因果性检验、AI4MATH HardLimits 硬投影护盾、24 维因果特征与
+    Quant Transformer 融合训练/回测/实盘执行能力。
+    """
+
+    name: str = "CustomPythonStrategy"
+    limits: HardLimits = HardLimits()
+    description: str = ""
+
+    @abstractmethod
+    def compute_alpha(
+        self,
+        close: np.ndarray,
+        volume: np.ndarray,
+        *,
+        open_: np.ndarray | None = None,
+        high: np.ndarray | None = None,
+        low: np.ndarray | None = None,
+        features: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """基于严格因果历史序列 ``[0..t]`` 返回长度 ``T`` 的目标仓位信号 ``∈ [-1, 1]``。"""
+
+
+class CallablePythonStrategy(BasePythonStrategy):
+    """将普通 Python 函数/Lambda 包装为可扩展策略插件。"""
+
+    def __init__(
+        self,
+        name: str,
+        fn: Callable[..., np.ndarray],
+        *,
+        limits: HardLimits | None = None,
+        description: str = "",
+    ) -> None:
+        self.name = name
+        self._fn = fn
+        self.limits = limits or HardLimits()
+        self.description = description
+
+    def compute_alpha(
+        self,
+        close: np.ndarray,
+        volume: np.ndarray,
+        *,
+        open_: np.ndarray | None = None,
+        high: np.ndarray | None = None,
+        low: np.ndarray | None = None,
+        features: np.ndarray | None = None,
+    ) -> np.ndarray:
+        return np.asarray(
+            self._fn(
+                close,
+                volume,
+                open_=open_,
+                high=high,
+                low=low,
+                features=features,
+            ),
+            dtype=np.float64,
+        )
+
+
+StrategyInput = Union[str, Path, "StrategySpec", BasePythonStrategy, Callable[..., np.ndarray]]
+
+
+class StrategyRegistry:
+    """支持 DSL 预设、`.dsl` 文件、Python 策略类与函数注册的全局策略中心。"""
+
+    def __init__(self) -> None:
+        self._items: dict[str, StrategyInput] = {}
+
+    def register(
+        self,
+        name: str,
+        strategy: StrategyInput,
+        *,
+        overwrite: bool = False,
+    ) -> None:
+        key = name.strip().lower()
+        if not key:
+            raise ValueError("策略注册名不能为空")
+        if key in self._items and not overwrite:
+            raise ValueError(f"策略 {name!r} 已注册；如需替换请传 overwrite=True")
+        self._items[key] = strategy
+
+    def get(self, name: str) -> StrategyInput:
+        key = name.strip().lower()
+        if key not in self._items:
+            available = ", ".join(self.list_names())
+            raise KeyError(f"未找到策略 {name!r}，当前已注册策略: [{available}]")
+        return self._items[key]
+
+    def contains(self, name: str) -> bool:
+        return name.strip().lower() in self._items
+
+    def list_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._items.keys()))
+
+
+STRATEGY_REGISTRY = StrategyRegistry()
+STRATEGY_REGISTRY.register("buy_low_sell_high", BUY_LOW_SELL_HIGH_DSL)
+STRATEGY_REGISTRY.register("simple_momentum", SIMPLE_MOMENTUM_STRATEGY_DSL)
+STRATEGY_REGISTRY.register("spectral_trend", SPECTRAL_TREND_STRATEGY_DSL)
+STRATEGY_REGISTRY.register("shockwave_reversion", SHOCKWAVE_REVERSION_STRATEGY_DSL)
+STRATEGY_REGISTRY.register("equity_long_timing", EQUITY_LONG_TIMING_DSL)
+STRATEGY_REGISTRY.register("volatility_breakout", VOLATILITY_BREAKOUT_DSL)
+
+
+def register_strategy(
+    name: str,
+    strategy: StrategyInput,
+    *,
+    overwrite: bool = False,
+) -> None:
+    """向全局注册中心注册任意自定义策略（DSL 文本 / `.dsl` 路径 / `BasePythonStrategy` / 函数）。"""
+    STRATEGY_REGISTRY.register(name, strategy, overwrite=overwrite)
+
+
+def get_strategy(name: str) -> StrategyInput:
+    """按注册名获取策略定义。"""
+    return STRATEGY_REGISTRY.get(name)
+
+
+def list_strategies() -> tuple[str, ...]:
+    """返回所有已注册的策略名称列表。"""
+    return STRATEGY_REGISTRY.list_names()
+
+
+def load_strategy_file(path: str | Path) -> str:
+    """从磁盘 `.dsl` / `.strategy` 文件读取 AI4MATH 策略文本。"""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"策略文件不存在: {p}")
+    return p.read_text(encoding="utf-8")
+
+
+def resolve_strategy_input(strategy: StrategyInput) -> StrategyInput:
+    """统一解析策略输入：支持注册名、文件路径、DSL 文本、StrategySpec 或 Python 策略对象。"""
+    if isinstance(strategy, Path):
+        return load_strategy_file(strategy)
+    if isinstance(strategy, str):
+        stripped = strategy.strip()
+        if STRATEGY_REGISTRY.contains(stripped):
+            return resolve_strategy_input(STRATEGY_REGISTRY.get(stripped))
+        if "\n" not in stripped and "strategy " not in stripped:
+            p = Path(stripped)
+            if p.is_file():
+                return load_strategy_file(p)
+        return strategy
+    return strategy
 
 
 def generate_regime_bars(

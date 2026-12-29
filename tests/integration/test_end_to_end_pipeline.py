@@ -426,3 +426,83 @@ def test_pruned_best_preset_end_to_end() -> None:
     assert np.isfinite(summary.prediction_mse)
 
 
+def test_extensible_strategy_registry_file_and_python_plugins(tmp_path) -> None:
+    """验证策略不写死：支持注册名、.dsl 文件、BasePythonStrategy、函数接入与未来泄露拦截。"""
+    from financetransform.pipeline import (
+        BasePythonStrategy,
+        list_strategies,
+        register_strategy,
+    )
+    from financetransform.strategy.verifier import CausalityError, HardLimits
+
+    names = list_strategies()
+    assert {"spectral_trend", "buy_low_sell_high", "volatility_breakout", "equity_long_timing"}.issubset(names)
+
+    # 1) 按注册名加载（如新增的 volatility_breakout）
+    bars = generate_regime_bars(num_bars=160, seed=71)
+    cfg = PipelineConfig.pruned_best(window_size=16, hidden_dim=48, supervised_epochs=2, device="cpu")
+    p_reg = EndToEndPipeline("volatility_breakout", pipeline_config=cfg)
+    assert p_reg.strategy.spec.name == "VolatilityBreakout"
+
+    # 2) 从自定义 .dsl 文件加载
+    dsl_file = tmp_path / "custom_momentum.dsl"
+    dsl_file.write_text(
+        """
+strategy CustomFileMomentum {
+  parameters { win : int := 6 in [3, 20]; }
+  preconditions { require has_liq : volume > 0; }
+  alpha_expr := tanh(0.7 * med_slope + 0.3 * ts_zscore(close, win));
+  invariants {
+    hard h_lev : max_leverage <= 1.0;
+    hard h_pos : max_position <= 0.75;
+    hard h_min : min_position >= -0.75;
+    hard h_short : allow_short == true;
+    hard h_turn : max_turnover <= 0.5;
+    hard h_dd : max_drawdown <= 0.25;
+    hard h_shk : shock_threshold <= 0.9;
+  }
+  sizing { target := clip(alpha, -1.0, 1.0); scale := 1.0; }
+}
+""",
+        encoding="utf-8",
+    )
+    p_file = EndToEndPipeline(dsl_file, pipeline_config=cfg)
+    assert p_file.strategy.spec.name == "CustomFileMomentum"
+    assert p_file.strategy.shield.limits.max_position == pytest.approx(0.75)
+
+    # 3) 纯 Python 自定义策略类（含只做多 HardLimits 与注册中心接入）
+    class CausalTrendPython(BasePythonStrategy):
+        name = "CustomCausalTrendPy"
+        limits = HardLimits(
+            max_leverage=1.0,
+            max_position=0.80,
+            min_position=0.0,
+            allow_short=False,
+            max_turnover=0.5,
+            max_drawdown=0.20,
+            shock_threshold=0.90,
+        )
+
+        def compute_alpha(self, close, volume, *, open_=None, high=None, low=None, features=None):
+            ret = np.zeros_like(close, dtype=np.float64)
+            if len(close) > 1:
+                ret[1:] = np.diff(np.log(np.maximum(close, 1e-8)))
+            return 0.4 + 0.4 * np.tanh(ret * 25.0)
+
+    register_strategy("custom_py_trend_test", CausalTrendPython(), overwrite=True)
+    p_py = EndToEndPipeline("custom_py_trend_test", pipeline_config=cfg)
+    assert p_py.strategy.causality_proof.ok is True
+    assert p_py.looped_model.config.action_bounds == pytest.approx((0.0, 0.80))
+    p_py.train_causal_dit(bars[:50])
+    p_py.train_virtual_rl(bars[50:105])
+    summary, _ = p_py.evaluate_walkforward(bars[105:])
+    assert np.isfinite(summary.final_equity)
+
+    # 4) 自动拦截包含未来函数的 Python 策略
+    def leaky_python_strategy(close, volume, **_kw):
+        return np.tanh((close - np.mean(close)) / (np.std(close) + 1e-8))  # 使用全序列均值 -> 泄露未来
+
+    with pytest.raises(CausalityError):
+        EndToEndPipeline(leaky_python_strategy, pipeline_config=cfg)
+
+

@@ -14,7 +14,7 @@
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.10%2B-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![NautilusTrader](https://img.shields.io/badge/NautilusTrader-1.231.0-1F2937)](https://nautilustrader.io/)
 [![Z3 Solver](https://img.shields.io/badge/Z3_Solver-4.13%2B-6A1B9A)](https://github.com/Z3Prover/z3)
-[![Tests](https://img.shields.io/badge/tests-102_passed-2EA44F?logo=pytest&logoColor=white)](tests/)
+[![Tests](https://img.shields.io/badge/tests-103_passed-2EA44F?logo=pytest&logoColor=white)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [在线交互式看板 (GitHub Pages)](https://ryan-yu-socialism.github.io/FinanceTransform/) · [技术报告 V3](docs/TECHNICAL_REPORT_V3.md) · [本地 HTML 看板](docs/v3_final_report.html) · [架构蓝图](docs/ARCHITECTURE.md) · [技术报告 V2](docs/TECHNICAL_REPORT_V2.md) · [引用](#引用--citation)
@@ -153,25 +153,49 @@ V3 早期快照把平均换手从 15.93 降到 0.96（−94%），平均 Sharpe 
 uv sync --extra dev
 ```
 
-### 使用 P2 UltraLite 精简配置
+### 使用 P2 UltraLite 与任意可扩展策略
+
+系统**不绑定任何单一策略**（`BuyLowSellHigh` 仅为内置示例之一）。`EndToEndPipeline` 原生支持 **4 种可扩展接入方式**：内置注册名（如 `spectral_trend`、`volatility_breakout`、`buy_low_sell_high`、`shockwave_reversion`、`equity_long_timing`）、`.dsl` 文件路径、Lean4 风格 DSL 源码，或任意继承 [`BasePythonStrategy`](src/financetransform/pipeline/strategies.py) 的纯 Python 策略（自动执行未来数据扰动因果校验并挂载 `StrategyShield` 硬护盾）。
 
 ```python
 from pathlib import Path
+import numpy as np
 
 from financetransform.data import load_bars_json
-from financetransform.pipeline import SPECTRAL_TREND_STRATEGY_DSL, EndToEndPipeline, PipelineConfig
+from financetransform.pipeline import (
+    BasePythonStrategy,
+    EndToEndPipeline,
+    PipelineConfig,
+    list_strategies,
+    register_strategy,
+)
+from financetransform.strategy.verifier import HardLimits
+
+print("内置策略列表:", list_strategies())
+
+# 方式 1：按注册名或 .dsl 文件路径加载任意策略
+cfg = PipelineConfig.pruned_best(target_volatility=0.008, seed=2026)
+pipe = EndToEndPipeline("volatility_breakout", pipeline_config=cfg)  # 或 Path("my_alpha.dsl")
+
+# 方式 2：自定义纯 Python 策略类（自动验证因果性 + Z3/Shield 护盾投影）
+class MyMomentumAlpha(BasePythonStrategy):
+    name = "MyMomentumAlpha"
+    limits = HardLimits(max_position=0.85, min_position=-0.85, allow_short=True)
+
+    def compute_alpha(self, close, volume, *, open_=None, high=None, low=None, features=None):
+        ret = np.zeros_like(close, dtype=np.float64)
+        if len(close) > 1:
+            ret[1:] = np.diff(np.log(np.maximum(close, 1e-8)))
+        return np.tanh(ret * 30.0)
+
+register_strategy("my_momentum", MyMomentumAlpha(), overwrite=True)
+pipe_custom = EndToEndPipeline("my_momentum", pipeline_config=cfg)
 
 bars = load_bars_json(Path("data/cache/binance_btcusdt_1h_4320.json"))
 embargo = 24
-dit_bars = bars[:1200]                    # 阶段 1：信号/DiT 段（P2 中仅登记时间边界）
-rl_bars = bars[1200 + embargo : 3576]     # 阶段 2：因果金融监督校准段
-eval_bars = bars[3576 + embargo :]        # 阶段 3：严格样本外评估段
-
-cfg = PipelineConfig.pruned_best(target_volatility=0.008, seed=2026)
-pipe = EndToEndPipeline(SPECTRAL_TREND_STRATEGY_DSL, pipeline_config=cfg)
-pipe.train_causal_dit(dit_bars)           # use_dit_denoiser=False：跳过 DiT 训练
-pipe.train_virtual_rl(rl_bars)            # IC + 净收益监督校准；P2 关闭 PPO
-summary, _ = pipe.evaluate_walkforward(eval_bars)
+pipe_custom.train_causal_dit(bars[:1200])
+pipe_custom.train_virtual_rl(bars[1200 + embargo : 3576])
+summary, _ = pipe_custom.evaluate_walkforward(bars[3576 + embargo :])
 print(f"Ret={summary.total_return:+.2%}  Sharpe={summary.sharpe_like:+.2f}  MaxDD={summary.max_drawdown:.2%}")
 ```
 
@@ -180,13 +204,17 @@ print(f"Ret={summary.total_return:+.2%}  Sharpe={summary.sharpe_like:+.2f}  MaxD
 ### 测试与复现
 
 ```bash
-# 102 项单元 / 属性 / 端到端集成测试（含未来数据扰动不变性测试）
+# 全量单元 / 属性 / 端到端集成测试（含未来数据扰动不变性 & 可扩展策略测试）
 uv run pytest -q
+
+# 用任意策略运行端到端闭环演示（可传注册名或 .dsl 文件路径）
+uv run python scripts/run_e2e_pipeline.py --strategy spectral_trend --pruned
+uv run python scripts/run_e2e_pipeline.py --list-strategies
 
 # 6 核心场景 V3 Full 基准 → artifacts/v3_core_benchmark.json
 uv run python scripts/run_v3_ablation.py --mode benchmark --subset core
 
-# 12 因子消融（4 场景子集）→ artifacts/v3_ablation_report.json
+# 12 因子消融（可用 --strategy 替换为任意自定义策略）→ artifacts/v3_ablation_report.json
 uv run python scripts/run_v3_ablation.py --mode ablation --subset ablation4
 #   只跑部分变体 / 快速模式：--variants 00,01,06 --fast
 
@@ -195,9 +223,6 @@ uv run python scripts/run_v3_ablation.py --mode pruned --subset core
 
 # 生成 V3 交互式 HTML 技术报告
 uv run python scripts/build_v3_html_report.py
-
-# 端到端演示（策略验证 → DiT → 虚拟盘 RL → 样本外对比 → Paper 下单）
-uv run python scripts/run_e2e_pipeline.py
 ```
 
 > [!NOTE]
@@ -221,7 +246,7 @@ financetransform/
 │   ├── portfolio/                # ledger.py 复式账本 · risk.py 锁存熔断风控
 │   ├── execution/                # adapters.py Sim / LocalPaper / CCXT / Alpaca
 │   └── pipeline/                 # workflow.py PipelineConfig / EndToEndPipeline · strategies.py 策略 DSL 库
-├── tests/                        # data / models / simulation / strategy / integration（102 项）
+├── tests/                        # data / models / simulation / strategy / integration（103 项）
 ├── scripts/                      # run_v3_ablation.py · build_v3_html_report.py · run_e2e_pipeline.py · ...
 ├── docs/                         # TECHNICAL_REPORT_V3.md · TECHNICAL_REPORT_V2.md · ARCHITECTURE.md
 ├── assets/                       # icon.svg · architecture_v3.png · ablation_benchmark.png · pruned_comparison.png

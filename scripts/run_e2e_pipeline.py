@@ -1,43 +1,62 @@
-"""一键运行端到端闭环演示（使用最简趋势策略 Demo）：
-给定 AI4MATH 形式化策略 -> 因果信号处理 + Causal DiT 提升信噪比
--> 虚拟盘 RL 训练策略条件 Looped Transformer -> 严格样本外真实结果对比
+"""一键运行端到端闭环演示（支持任意已注册策略名、.dsl 策略文件或自定义策略）：
+给定 AI4MATH 形式化策略 / 自定义因果策略 -> 多尺度因果信号处理 (+ Causal DiT)
+-> Quant Transformer 监督校准 / 虚拟盘 RL -> 严格样本外真实结果对比
 -> Paper 完整成交与资金费闭环校验。
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 
 from financetransform.causal import PointInTimeDataFeed
 from financetransform.execution import LocalPaperAdapter
 from financetransform.pipeline import (
-    SIMPLE_MOMENTUM_STRATEGY_DSL,
     EndToEndPipeline,
     LivePaperRunner,
     PipelineConfig,
     generate_regime_bars,
+    list_strategies,
 )
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="FinanceTransform 可扩展策略端到端演示")
+    parser.add_argument(
+        "--strategy",
+        type=str,
+        default="spectral_trend",
+        help="策略注册名或 .dsl 文件路径（默认 spectral_trend）",
+    )
+    parser.add_argument("--list-strategies", action="store_true", help="列出所有内置已注册策略并退出")
+    parser.add_argument("--pruned", action="store_true", help="使用 P2 UltraLite 精简配置")
+    args = parser.parse_args()
+
+    if args.list_strategies:
+        print("可用内置策略:", ", ".join(list_strategies()))
+        return
+
     bars = generate_regime_bars(num_bars=320, seed=42)
     # 严格按时间顺序切分，禁止后续阶段与前序阶段重叠
     dit_bars = bars[:140]
     rl_bars = bars[140:230]
     eval_bars = bars[230:]
 
-    cfg = PipelineConfig(
-        window_size=24,
-        dit_epochs=6,
-        rl_episodes=3,
-        num_loops=4,
-        grad_last_k_loops=2,
-    )
-    pipeline = EndToEndPipeline(SIMPLE_MOMENTUM_STRATEGY_DSL, pipeline_config=cfg)
+    if args.pruned:
+        cfg = PipelineConfig.pruned_best(window_size=24, supervised_epochs=6)
+    else:
+        cfg = PipelineConfig(
+            window_size=24,
+            dit_epochs=6,
+            rl_episodes=3,
+            num_loops=4,
+            grad_last_k_loops=2,
+        )
+    pipeline = EndToEndPipeline(args.strategy, pipeline_config=cfg)
 
     print(f"[1/4] 设备: {pipeline.device}")
     print(
-        f"      策略(最简Demo): {pipeline.strategy.spec.name} | "
+        f"      策略: {pipeline.strategy.spec.name} | "
         f"因果证明={pipeline.strategy.causality_proof.ok} (warmup={pipeline.strategy.causality_proof.warmup}) | "
         f"Z3一致性={pipeline.strategy.invariant_report.ok if pipeline.strategy.invariant_report else False}"
     )
